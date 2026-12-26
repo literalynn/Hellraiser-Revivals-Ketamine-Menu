@@ -323,7 +323,7 @@ void ToggleRow(Toggle t, const feat::Snapshot& snap)
     bool v = feat::g_on[t];
     if (Switch("##sw", &v)) {
         feat::g_on[t] = v;
-        feat::Save();
+        feat::Save(t);
     }
     ImGui::EndDisabled();
     Tooltip(rowMin, {rowMin.x + avail, rowMin.y + ImGui::GetFrameHeight()}, why.empty() ? info.help : why);
@@ -350,11 +350,11 @@ void SliderRow(Value v, const char* label, const char* fmt, const feat::Snapshot
     float val = feat::g_value[v];
     const char* shown = v == feat::Fov && val < lo ? T("Game default") : fmt;
     if (ImGui::SliderFloat("##v", &val, lo, info.max, shown, ImGuiSliderFlags_AlwaysClamp)) feat::g_value[v] = val;
-    if (ImGui::IsItemDeactivatedAfterEdit()) feat::Save();
+    if (ImGui::IsItemDeactivatedAfterEdit()) feat::Save(v);
     ImGui::SameLine();
     if (ImGui::Button(resetLabel)) {
         feat::g_value[v] = info.def;
-        feat::Save();
+        feat::Save(v);
     }
     ImGui::EndDisabled();
     Tooltip(rowMin, {rowMin.x + avail * 0.40f, rowMin.y + ImGui::GetFrameHeight()}, why.empty() ? help : why);
@@ -760,8 +760,7 @@ void TabSettings(const feat::Snapshot& s)
         if (ImGui::Button(T("Reset"))) {
             cfg::Reset();
             cfg::SetString("Menu", "Language", lang::kLangs[lang::Get()].code); // keep the language the menu shows
-            for (int t = 0; t < feat::ToggleCount; t++) feat::g_on[t] = feat::kToggles[t].def;
-            for (int v = 0; v < feat::ValueCount; v++) feat::g_value[v] = feat::kValues[v].def;
+            feat::Reset();
             for (auto& k : g_hotkey) k = 0;
             g_menuKey = VK_INSERT;
             g_menuKey2 = VK_F8;
@@ -851,7 +850,7 @@ void Sidebar()
     ImGui::EndChild();
 }
 
-// Spec line: GAME 1.1.1.227384   CPU Ryzen 7 9800X3D   GPU GeForce RTX 5090 32 GB   RAM 64 GB   DISPLAY 2560 × 1440   FPS 144
+// Spec line: GAME 1.3.0.228270   CPU Ryzen 7 9800X3D   GPU GeForce RTX 5090 32 GB   RAM 64 GB   DISPLAY 2560 × 1440   FPS 144
 void Footer()
 {
     float s = S(), size = kBaseFont * 0.78f * s, labelSize = kBaseFont * 0.66f * s;
@@ -929,7 +928,7 @@ void Init(void* dllModule, const std::string& gameVersion)
 {
     g_module = static_cast<HMODULE>(dllModule);
     g_game = gameVersion.substr(0, gameVersion.find('_')); // "1.0.1.227219_HellraiserGame_Shipping..."
-    if (g_game.empty() && GetEnvironmentVariableA("KM_PREVIEW", nullptr, 0)) g_game = "1.1.1.227384"; // test host
+    if (g_game.empty() && GetEnvironmentVariableA("KM_PREVIEW", nullptr, 0)) g_game = "1.3.0.228270"; // test host
     g_menuKey = unsigned(cfg::GetInt("Menu", "Key", VK_INSERT));
     g_menuKey2 = unsigned(cfg::GetInt("Menu", "Key2", VK_F8));
     int language = lang::FromCode(cfg::GetString("Menu", "Language").c_str());
@@ -974,7 +973,7 @@ bool IsOpen() { return g_open; }
 
 bool WantsFrame()
 {
-    if (g_open || feat::g_on[feat::Esp] || (feat::g_on[feat::SilentAim] && feat::g_on[feat::EspAimFov])) return true;
+    if (g_open || feat::EspVisible()) return true;
     std::lock_guard lock(g_toastMutex);
     return !g_toasts.empty();
 }
@@ -1010,15 +1009,16 @@ bool OnKeyDown(unsigned vk)
         return true;
     }
     if (g_open) return false;
-    for (int t = 0; t < feat::ToggleCount; t++) {
+    bool used = false;
+    for (int t = 0; t < feat::ToggleCount; t++) { // several options may share a key
         if (g_hotkey[t] != int(vk)) continue;
         bool on = !feat::g_on[t];
         feat::g_on[t] = on;
-        feat::Save();
+        feat::Save(Toggle(t));
         PushToast(T(feat::kToggles[t].label), on ? 1 : 0);
-        return true;
+        used = true;
     }
-    return false;
+    return used;
 }
 
 } // namespace menu

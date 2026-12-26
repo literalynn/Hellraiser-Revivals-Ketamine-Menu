@@ -1,6 +1,8 @@
 // Test host: a window with a DX11 or DX12 swapchain that loads the trainer DLL, opens the menu with a posted Insert key
 // and saves a screenshot of its client area. Usage: overlay_host <dx11|dx12> <path\to\winmm.dll> <out.bmp> [width height]
 // No global input is injected, and the window never steals focus.
+// KM_TEST_NEWQUEUE (dx12): halfway through, the swapchain is replaced by one that presents on another queue, as turning
+// frame generation on or off does. The overlay must log that it starts over, and still draw.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
@@ -67,6 +69,26 @@ int wmain(int argc, wchar_t** argv)
     HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     UINT rtvStride = 0;
 
+    auto createSwapchain12 = [&] { // a new queue and its swapchain
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        dev12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        IDXGIFactory4* factory = nullptr;
+        CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.BufferCount = N;
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sd.SampleDesc.Count = 1;
+        IDXGISwapChain1* sc1 = nullptr;
+        HRESULT hr = factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1);
+        factory->Release();
+        if (FAILED(hr)) return false;
+        sc1->QueryInterface(IID_PPV_ARGS(&sc12));
+        sc1->Release();
+        return true;
+    };
+
     if (!dx12) {
         DXGI_SWAP_CHAIN_DESC sd{};
         sd.BufferCount = 2;
@@ -81,21 +103,7 @@ int wmain(int argc, wchar_t** argv)
             return printf("FAIL dx11 init\n"), 1;
     } else {
         if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12)))) return printf("FAIL dx12 device\n"), 1;
-        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
-        dev12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
-        IDXGIFactory4* factory = nullptr;
-        CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-        DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.BufferCount = N;
-        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        sd.SampleDesc.Count = 1;
-        IDXGISwapChain1* sc1 = nullptr;
-        if (FAILED(factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1))) return printf("FAIL dx12 swapchain\n"), 1;
-        sc1->QueryInterface(IID_PPV_ARGS(&sc12));
-        sc1->Release();
-        factory->Release();
+        if (!createSwapchain12()) return printf("FAIL dx12 swapchain\n"), 1;
         D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, N};
         dev12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));
         rtvStride = dev12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -117,6 +125,12 @@ int wmain(int argc, wchar_t** argv)
         if (frame == 90) PostMessageW(hwnd, WM_KEYDOWN, VK_INSERT, 1);
         if (frame == 92) PostMessageW(hwnd, WM_KEYUP, VK_INSERT, 0xC0000001);
         if (frame == 200) SaveClientBmp(hwnd, argv[3]);
+        if (frame == 150 && dx12 && GetEnvironmentVariableA("KM_TEST_NEWQUEUE", nullptr, 0)) {
+            fence->SetEventOnCompletion(fenceCounter, fenceEvent);
+            WaitForSingleObject(fenceEvent, INFINITE);
+            sc12->Release(); // the old queue stays alive, as the game's does
+            if (!createSwapchain12()) return printf("FAIL second swapchain\n"), 1;
+        }
 
         if (!dx12) {
             ID3D11Texture2D* buf = nullptr;

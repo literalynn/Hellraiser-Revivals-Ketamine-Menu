@@ -93,9 +93,12 @@ struct EspFrame {
     std::vector<EspThing> things;
 };
 EspFrame GetEspFrame();
+bool EspVisible(); // there is a fresh frame to draw
 
-void Init();  // loads toggles/values from the ini, registers the game-thread tick
-void Save();  // writes toggles/values to the ini
+void Init(); // loads toggles/values from the ini, registers the game-thread tick
+void Save(Toggle t); // writes one toggle / value to the ini
+void Save(Value v);
+void Reset(); // every toggle and value back to its default, saved positions forgotten (the ini is up to the caller)
 
 // One-shot actions, queued to the game thread.
 void Heal();

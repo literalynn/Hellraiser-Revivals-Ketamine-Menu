@@ -25,10 +25,12 @@ std::string Name(const UObject* obj);
 UClass* ClassOf(const UObject* obj);
 UObject* OuterOf(const UObject* obj);
 bool IsA(const UObject* obj, const UClass* cls);
+bool IsA(const UObject* obj, const char* className); // no lookup: for Blueprint classes a level may not have
 bool IsChildOf(const UClass* cls, const UClass* parent);
 bool IsDefaultObject(const UObject* obj); // class default objects / archetypes: never gameplay instances
 
-UClass* FindClass(const char* name); // cached; nullptr if not loaded
+// Cached; nullptr if not loaded. A missing class is only looked for again after `retryMs`: it takes a pass over every object.
+UClass* FindClass(const char* name, unsigned retryMs = 3000);
 UObject* FindObject(const char* name, const UClass* cls = nullptr); // first live, non-default match
 std::string NameToString(const void* fname); // an FName value (8 bytes) stored anywhere
 

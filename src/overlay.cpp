@@ -74,6 +74,7 @@ struct Frame {
 struct Dx12 {
     ID3D12Device* device;
     ID3D12CommandQueue* queue;       // the game's present queue
+    int queueSlot = -1;              // where the swapchain object keeps it (in pointers), -1 = not found there
     ID3D12CommandQueue* uploadQueue; // ours, for ImGui texture uploads
     ID3D12DescriptorHeap* rtvHeap;
     ID3D12DescriptorHeap* srvHeap;
@@ -138,7 +139,7 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* q, UINT n, ID3D
         g_stallLogged = true;
         km::Log("DXGI: the game renders but no Present reached the overlay for 5 s (another overlay in the way?)");
     }
-    if (q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (!g_backendReady && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) { // only until the present queue is known
         std::lock_guard lock(g_queueMutex);
         if (g_queues.size() < 8 && std::find(g_queues.begin(), g_queues.end(), q) == g_queues.end()) {
             q->AddRef();
@@ -152,7 +153,7 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* q, UINT n, ID3D
 // The queue the swapchain presents on. With frame generation or another overlay the game submits to several direct
 // queues, and drawing on one that doesn't present races the present (corruption or device removal). Devices are
 // compared by GPU (adapter LUID): interposers (Streamline, RTSS...) can hand out different objects for one device.
-ID3D12CommandQueue* FindPresentQueue(IDXGISwapChain* sc, ID3D12Device* device, bool& inSwapchain, bool logAll)
+ID3D12CommandQueue* FindPresentQueue(IDXGISwapChain* sc, ID3D12Device* device, int& slot, bool logAll)
 {
     // DXGI keeps a pointer to its queue inside the swapchain object: look for a queue we know there.
     uintptr_t mem[512] = {};
@@ -167,19 +168,31 @@ ID3D12CommandQueue* FindPresentQueue(IDXGISwapChain* sc, ID3D12Device* device, b
             LUID l = d->GetAdapterLuid();
             sameGpu = l.LowPart == gpu.LowPart && l.HighPart == gpu.HighPart;
         }
-        bool referenced = scanned && std::find(std::begin(mem), std::end(mem), reinterpret_cast<uintptr_t>(q)) != std::end(mem);
+        int at = int(std::find(std::begin(mem), std::end(mem), reinterpret_cast<uintptr_t>(q)) - std::begin(mem));
+        bool referenced = scanned && at < int(std::size(mem));
         if (logAll)
             km::Log("DX12:   queue %p, device %p, %s GPU%s", static_cast<void*>(q), static_cast<void*>(d),
                     sameGpu ? "same" : "other", referenced ? ", referenced by the swapchain" : "");
         SafeRelease(d);
         if (!sameGpu) continue;
-        if (referenced && !inSwapchain) {
-            inSwapchain = true;
+        if (referenced && slot < 0) {
+            slot = at;
             first = q;
         }
         if (!first) first = q;
     }
     return first;
+}
+
+// Turning frame generation on or off can give the game a swapchain that presents on another queue, everything else
+// being the same: drawing on the old one would then race the present.
+bool QueueChanged(IDXGISwapChain* sc)
+{
+    ID3D12CommandQueue* q = nullptr;
+    if (g12.queueSlot < 0 || (ue::SafeRead(reinterpret_cast<void**>(sc) + g12.queueSlot, &q, sizeof(q)) && q == g12.queue))
+        return false;
+    km::Log("DX12: the swapchain now presents on another queue, starting over");
+    return true;
 }
 
 void HookExecuteCommandLists(ID3D12Device* device)
@@ -219,19 +232,19 @@ bool InitDx12(IDXGISwapChain* sc, const DXGI_SWAP_CHAIN_DESC& sd, ID3D12Device* 
 {
     ID3D12CommandQueue* queue = nullptr;
     const char* how = "from swapchain";
+    int slot = -1;
     if (FAILED(sc->GetDevice(IID_PPV_ARGS(&queue)))) {
         if (!g_ecHooked) HookExecuteCommandLists(device);
-        bool inSwapchain = false;
         if (++g_queueWait == 120) km::Log("DX12: swapchain device %p, direct queues seen:", static_cast<void*>(device));
-        queue = FindPresentQueue(sc, device, inSwapchain, g_queueWait == 120);
+        queue = FindPresentQueue(sc, device, slot, g_queueWait == 120);
         if (!queue && g_queueWait >= 600) {
             km::Log("DX12: no queue of this GPU after ~10 s, overlay disabled");
             g_failed = true;
             return false;
         }
         // Not referenced by the swapchain yet: give its queue ~2 s of frames to submit before settling.
-        if (!queue || (!inSwapchain && g_queueWait < 120)) return false;
-        how = inSwapchain ? "found in swapchain" : "first direct queue of the GPU";
+        if (!queue || (slot < 0 && g_queueWait < 120)) return false;
+        how = slot >= 0 ? "found in swapchain" : "first direct queue of the GPU";
         queue->AddRef();
         // An interposer may wrap the device: create our objects on the queue's own device so they belong together.
         ID3D12Device* qd = nullptr;
@@ -248,6 +261,8 @@ bool InitDx12(IDXGISwapChain* sc, const DXGI_SWAP_CHAIN_DESC& sd, ID3D12Device* 
     device->AddRef();
     g12.device = device;
     g12.queue = queue;
+    g12.queueSlot = slot;
+    g_queueWait = 0; // counted again for the next swapchain
 
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, sd.BufferCount};
     D3D12_DESCRIPTOR_HEAP_DESC srvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvSlots,
@@ -505,7 +520,7 @@ bool EnsureRenderer(IDXGISwapChain* sc)
     }
     IUnknown* device = d12 ? static_cast<IUnknown*>(d12) : d11;
     Key key{device, sd.BufferCount, sd.BufferDesc.Format};
-    bool ok = g_backendReady && key == g_key;
+    bool ok = g_backendReady && key == g_key && !QueueChanged(sc);
     if (!ok) {
         ShutdownRenderer();
         g_api = d12 ? "DX12" : "DX11";
@@ -664,7 +679,10 @@ HWND FindVisibleProcessWindow()
         [](HWND w, LPARAM out) -> BOOL {
             DWORD pid = 0;
             GetWindowThreadProcessId(w, &pid);
-            if (pid != GetCurrentProcessId() || !IsWindowVisible(w)) return TRUE;
+            wchar_t cls[32] = {};
+            GetClassNameW(w, cls, 32);
+            // The engine's splash window comes before it has picked its graphics API: creating our device then races it.
+            if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !wcscmp(cls, L"SplashScreenClass")) return TRUE;
             *reinterpret_cast<HWND*>(out) = w;
             return FALSE;
         },

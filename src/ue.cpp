@@ -7,6 +7,9 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ue {
@@ -52,10 +55,29 @@ struct {
     bool ready;
 } g;
 
+// Lookup caches. Blueprint classes are unloaded with their level and their memory is reused: members are keyed by their
+// owner's name besides its address, and cached objects are checked before use (StillNamed).
+struct MemberKey {
+    const void* owner; // class, struct or function
+    uint64_t ownerName;
+    std::string_view name; // of g_memberNames
+    bool operator==(const MemberKey&) const = default;
+};
+struct MemberHash {
+    size_t operator()(const MemberKey& k) const
+    {
+        return std::hash<std::string_view>{}(k.name) ^ (reinterpret_cast<uintptr_t>(k.owner) >> 4) * 0x9E3779B97F4A7C15;
+    }
+};
+struct CachedClass {
+    Weak cls;
+    uint64_t missedAt = 0; // when it was last looked for in vain
+};
 std::mutex g_cacheMutex;
-std::map<std::pair<const void*, std::string>, Prop> g_props;
-std::map<std::pair<const void*, std::string>, UFunction*> g_funcs;
-std::map<std::string, UClass*> g_classes;
+std::unordered_set<std::string> g_memberNames;
+std::unordered_map<MemberKey, Prop, MemberHash> g_props;
+std::unordered_map<MemberKey, Weak, MemberHash> g_funcs;
+std::map<std::string, CachedClass, std::less<>> g_classes;
 
 std::mutex g_taskMutex;
 std::vector<std::function<void()>> g_tasks;
@@ -134,6 +156,21 @@ bool NameEquals(const void* fname, const char* text)
 }
 
 const void* SuperOf(const void* s) { return Read<const void*>(s, off::StructSuper); }
+
+UObject* StillNamed(const Weak& w, const char* name)
+{
+    UObject* o = w.Get();
+    return o && NameEquals(reinterpret_cast<uint8_t*>(o) + off::ObjName, name) ? o : nullptr;
+}
+
+MemberKey KeyOf(const void* owner, const char* name) { return {owner, Read<uint64_t>(owner, off::ObjName), name}; }
+
+// Same key, its name kept for good (g_cacheMutex held).
+MemberKey Stored(MemberKey key)
+{
+    key.name = *g_memberNames.emplace(key.name).first;
+    return key;
+}
 
 // ------------------------------------------------------------------ discovery
 
@@ -225,7 +262,7 @@ void GameThreadWork()
     static uint64_t lastTick, lastPoll, lastFrameTick;
     static int64_t lastFrame = -1;
     uint64_t now = PreciseMs();
-    if (g_tasksPending.exchange(false)) {
+    if (g_tasksPending.load(std::memory_order_relaxed) && g_tasksPending.exchange(false)) {
         std::vector<std::function<void()>> tasks;
         {
             std::lock_guard lock(g_taskMutex);
@@ -297,7 +334,8 @@ bool SelfTest(bool quiet)
     UClass* actor = FindClass("Actor");
     Prop root = actor ? FindProp(actor, "RootComponent") : Prop{};
     Prop canBeDamaged = actor ? FindProp(actor, "bCanBeDamaged") : Prop{};
-    bool ok = root && root.offset >= 0x28 && root.offset <= 0x1000 && canBeDamaged.boolMask;    if (ok || !quiet)
+    bool ok = root && root.offset >= 0x28 && root.offset <= 0x1000 && canBeDamaged.boolMask;
+    if (ok || !quiet)
         km::Log("Self-test: Actor %s, RootComponent @0x%X, bCanBeDamaged @0x%X mask 0x%X", actor ? "found" : "MISSING",
                 root.offset, canBeDamaged.offset, canBeDamaged.boolMask);
     if (!ok) return false;
@@ -389,16 +427,27 @@ bool IsChildOf(const UClass* cls, const UClass* parent)
 
 bool IsA(const UObject* obj, const UClass* cls) { return IsChildOf(ClassOf(obj), cls); }
 
+bool IsA(const UObject* obj, const char* className)
+{
+    for (const void* c = ClassOf(obj); c; c = SuperOf(c))
+        if (NameEquals(static_cast<const uint8_t*>(c) + off::ObjName, className)) return true;
+    return false;
+}
+
 bool IsDefaultObject(const UObject* obj)
 {
     return Read<uint32_t>(obj, off::ObjFlags) & (RF_ClassDefaultObject | RF_ArchetypeObject);
 }
 
-UClass* FindClass(const char* name)
+UClass* FindClass(const char* name, unsigned retryMs)
 {
+    uint64_t now = GetTickCount64();
     {
         std::lock_guard lock(g_cacheMutex);
-        if (auto it = g_classes.find(name); it != g_classes.end()) return it->second;
+        if (auto it = g_classes.find(name); it != g_classes.end()) {
+            if (UObject* o = StillNamed(it->second.cls, name)) return reinterpret_cast<UClass*>(o);
+            if (it->second.missedAt && now - it->second.missedAt < retryMs) return nullptr;
+        }
     }
     static UClass* classClass; // UClass's own class: the object named "Class" whose class is itself
     UClass* found = nullptr;
@@ -415,10 +464,8 @@ UClass* FindClass(const char* name)
         found = reinterpret_cast<UClass*>(o);
         return false;
     });
-    if (found) { // only cache hits: a missing class may be loaded later (e.g. with the next level)
-        std::lock_guard lock(g_cacheMutex);
-        g_classes[name] = found;
-    }
+    std::lock_guard lock(g_cacheMutex);
+    g_classes[name] = {Weak(reinterpret_cast<UObject*>(found)), found ? 0 : now};
     return found;
 }
 
@@ -438,7 +485,7 @@ UObject* FindObject(const char* name, const UClass* cls)
 Prop FindProp(const UClass* structOrClass, const char* name)
 {
     if (!structOrClass) return {};
-    auto key = std::make_pair(static_cast<const void*>(structOrClass), std::string(name));
+    MemberKey key = KeyOf(structOrClass, name);
     {
         std::lock_guard lock(g_cacheMutex);
         if (auto it = g_props.find(key); it != g_props.end()) return it->second;
@@ -459,24 +506,27 @@ Prop FindProp(const UClass* structOrClass, const char* name)
         }
     }
     std::lock_guard lock(g_cacheMutex);
-    g_props[key] = prop;
+    g_props[Stored(key)] = prop;
     return prop;
 }
 
 UFunction* FindFunction(const UClass* cls, const char* name)
 {
     if (!cls) return nullptr;
-    auto key = std::make_pair(static_cast<const void*>(cls), std::string(name));
+    MemberKey key = KeyOf(cls, name);
     {
         std::lock_guard lock(g_cacheMutex);
-        if (auto it = g_funcs.find(key); it != g_funcs.end()) return it->second;
+        if (auto it = g_funcs.find(key); it != g_funcs.end()) {
+            if (!it->second.obj) return nullptr; // the class has no such function
+            if (UObject* o = StillNamed(it->second, name)) return reinterpret_cast<UFunction*>(o);
+        }
     }
     UFunction* found = nullptr;
     for (const void* s = cls; s && !found; s = SuperOf(s))
         for (auto* f = Read<const uint8_t*>(s, off::StructChildren); f && !found; f = Read<const uint8_t*>(f, off::UFieldNext))
             if (NameEquals(f + off::ObjName, name)) found = reinterpret_cast<UFunction*>(const_cast<uint8_t*>(f));
     std::lock_guard lock(g_cacheMutex);
-    g_funcs[key] = found;
+    g_funcs[Stored(key)] = Weak(reinterpret_cast<UObject*>(found));
     return found;
 }
 

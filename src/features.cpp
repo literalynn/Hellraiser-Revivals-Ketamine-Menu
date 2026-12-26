@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 
 using namespace ue;
 
@@ -92,7 +93,7 @@ Snapshot g_snap;
 // Game-thread state.
 struct State {
     Weak pc, player, attrs, cmc, cheat, objectives;
-    Weak cheatPawn; // the pawn the tag-based cheats (invisible, infinite ammo) were applied to
+    Weak pawn; // the last player seen: the per-pawn state below is about it, also while the game plays without a player
     uint64_t lockAt = 0;                 // when the current lockpick close-up opened (UINT64_MAX: already opened)
     uint64_t splashAt = 0, splashSince = 0; // last / first look for the startup splash screens
     bool introsDone = false;
@@ -101,13 +102,13 @@ struct State {
     std::map<std::string, Weak> cdo;
     std::map<std::string, Weak> items;
     std::vector<Weak> enemies;
-    uint64_t pcScanAt = 0, enemiesAt = 0, slowAt = 0, cheatClassAt = 0;
-    bool cheatTried = false, cheatClass = false;
+    uint64_t pcScanAt = 0, enemiesAt = 0, slowAt = 0;
+    bool cheatTried = false;
     bool cheatState[ToggleCount] = {};
     bool applied[ToggleCount] = {};
     float lastValue[ValueCount] = {};
     std::map<std::string, float> originals; // data-asset values we changed, restored when turned off
-    std::map<UObject*, int> maxAmmo, maxDurability;
+    std::map<std::pair<UObject*, int32_t>, int> maxAmmo, maxDurability; // by item info and its object index
     std::vector<std::pair<Weak, uint8_t>> hiddenWidgets;
     std::map<UObject*, std::pair<int32_t, float>> enemyHealth; // object index + last health seen, to measure damage
     Weak camera;                            // free camera actor
@@ -116,7 +117,6 @@ struct State {
     double camAt = 0, camSince = 0; // last move / start, in PreciseSeconds
     int camMoves = 0;
     float jumpZ = 0;
-    float speedBase = -1;
     std::array<Vec, 3> slotPos{};
     std::array<std::string, 3> slotMap;
 } s;
@@ -268,6 +268,19 @@ bool Track(Toggle t, const std::function<void()>& off)
     return on;
 }
 
+// The live actors of a class, from the engine's own per-class index: going over every object of the game for them
+// (225,000 in a level) was a hitch each second. Actors of a level that's loaded but not shown yet are left out.
+// The engine fills the array it's handed back again: nothing leaks.
+std::vector<UObject*> Actors(const char* className)
+{
+    static TArray<UObject*> found{};
+    UClass* cls = FindClass(className);
+    Call all(Cdo("GameplayStatics"), "GetAllActorsOfClass");
+    if (!cls || !all.Arg(0, s.pc.Get()).Arg(1, cls).Arg(2, found).Run()) return {};
+    found = all.Out<TArray<UObject*>>("OutActors");
+    return {found.data, found.data + found.num};
+}
+
 UObject* CheatManager()
 {
     if (UObject* cm = s.cheat.Get()) return cm;
@@ -301,14 +314,7 @@ UObject* CheatManager()
 // until then, report whether it could be.
 bool CheatAvailable()
 {
-    if (s.cheat.Get()) return true;
-    if (s.cheatTried || !s.pc.Get()) return false;
-    uint64_t now = GetTickCount64();
-    if (!s.cheatClass && now - s.cheatClassAt > 1000) { // FindClass only caches hits: look for it once a second
-        s.cheatClassAt = now;
-        s.cheatClass = FindClass("BP_InfernoCheatManager_C") != nullptr;
-    }
-    return s.cheatClass;
+    return s.cheat.Get() || (!s.cheatTried && s.pc.Get() && FindClass("BP_InfernoCheatManager_C"));
 }
 
 bool CheatCall(const char* fn)
@@ -342,7 +348,6 @@ struct ItemAsset {
     const uint8_t* data; // FAssetData
 };
 std::vector<ItemAsset> g_itemAssets;
-std::vector<std::string> g_itemsLeftOut; // paid / bonus content, also when it happens to be loaded
 int32_t g_assetDataSize = 0;
 
 void ReadItemAssets()
@@ -375,7 +380,6 @@ void ReadItemAssets()
             low.find("extracontent") != std::string::npos || low.find("dlc") != std::string::npos ||
             low.find("retail") != std::string::npos || low.find("bonus") != std::string::npos) {
             skipped += " " + asset + " (" + folder + ")";
-            g_itemsLeftOut.push_back(asset);
             continue;
         }
         g_itemAssets.push_back({asset, NameToString(e + cls.offset + 8), e}); // AssetClassPath.AssetName
@@ -414,11 +418,8 @@ int ItemCount(UObject* item, bool withStash = false)
 // Pickups of this item lying in the level.
 std::vector<UObject*> Pickables(UObject* item)
 {
-    std::vector<UObject*> out;
-    ForEachInstance(FindClass("CorePickable"), [&](UObject* o) {
-        if (Ptr(o, "Item") == item) out.push_back(o);
-        return true;
-    });
+    std::vector<UObject*> out = Actors("CorePickable");
+    std::erase_if(out, [item](UObject* o) { return Ptr(o, "Item") != item; });
     return out;
 }
 
@@ -427,10 +428,7 @@ void RefreshEnemies(uint64_t now)
     if (now - s.enemiesAt < 1000) return;
     s.enemiesAt = now;
     s.enemies.clear();
-    ForEachInstance(FindClass("EnemyCharacter"), [](UObject* o) {
-        s.enemies.emplace_back(o);
-        return true;
-    });
+    for (UObject* o : Actors("EnemyCharacter")) s.enemies.emplace_back(o);
 }
 
 template <class F> void ForEachEnemy(F&& f)
@@ -576,6 +574,14 @@ void TickEnemyDamage(UObject* player, uint64_t now)
 
 std::mutex g_espMutex;
 EspFrame g_esp;
+std::atomic<double> g_espAt{-1}; // when g_esp was measured (PreciseSeconds), negative when it's empty
+
+void PublishEsp(EspFrame&& f)
+{
+    std::lock_guard lock(g_espMutex);
+    g_espAt = f.camera ? PreciseSeconds() : -1;
+    g_esp = std::move(f);
+}
 
 // Bones worth drawing on any rig (human or not), each linked to its nearest drawn ancestor.
 struct Skeleton {
@@ -634,18 +640,20 @@ Skeleton& SkeletonOf(UObject* mesh)
             }
         }
     }
-    static int logged;
-    if (logged++ < 8) km::Log("ESP skeleton: %s keeps %zu of %d bones", Name(reinterpret_cast<UObject*>(ClassOf(OuterOf(mesh)))).c_str(), sk.bones.size(), n);
+    static std::set<std::string> logged;
+    std::string owner = Name(reinterpret_cast<UObject*>(ClassOf(OuterOf(mesh))));
+    if (logged.insert(owner).second) km::Log("ESP skeleton: %s keeps %zu of %d bones", owner.c_str(), sk.bones.size(), n);
     return sk;
 }
 
 // "BP_Cultist_Melee_C" -> "Cultist Melee"
 std::string PrettyClass(UObject* actor)
 {
-    static std::map<UClass*, std::string> cache;
-    UClass* cls = ClassOf(actor);
-    if (auto it = cache.find(cls); it != cache.end()) return it->second;
-    std::string n = Name(reinterpret_cast<UObject*>(cls));
+    static std::map<std::pair<UObject*, int32_t>, std::string> cache; // class and its object index
+    auto* cls = reinterpret_cast<UObject*>(ClassOf(actor));
+    std::pair key{cls, Weak(cls).index};
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    std::string n = Name(cls);
     for (const char* prefix : {"BP_", "ABP_", "CH_", "B_"})
         if (n.rfind(prefix, 0) == 0) n.erase(0, strlen(prefix));
     if (n.size() > 2 && n.compare(n.size() - 2, 2, "_C") == 0) n.resize(n.size() - 2);
@@ -658,7 +666,7 @@ std::string PrettyClass(UObject* actor)
         if (!(c == ' ' && (out.empty() || out.back() == ' '))) out += c;
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
-    return cache[cls] = out.empty() ? "Enemy" : out;
+    return cache[key] = out.empty() ? "Enemy" : out;
 }
 
 std::vector<EspThing> g_world; // items / containers / save points with their (static) positions
@@ -669,17 +677,10 @@ void RefreshWorld(uint64_t now)
     if (now - g_worldAt < 1000) return;
     g_worldAt = now;
     g_world.clear();
-    UClass* pickable = g_on[EspItems] ? FindClass("CorePickable") : nullptr;
-    UClass* shelf = g_on[EspContainers] ? FindClass("ShelfLootContainer") : nullptr;
-    UClass* chest = g_on[EspContainers] ? FindClass("BP_LootContainerChest_C") : nullptr;
-    UClass* crate = g_on[EspContainers] ? FindClass("BPD_DestructableLoot_C") : nullptr;
-    UClass* save = g_on[EspSavePoints] ? FindClass("BP_TASK_SavePoint_C") : nullptr;
-    std::vector<std::pair<UObject*, EspThing>> found;
+    auto add = [](UObject* o, std::string label, EspKind kind) { g_world.push_back({std::move(label), Location(o), 0, kind}); };
     int pickups = 0, inactive = 0, hiddenCount = 0, empty = 0; // logged below: why pickups are (not) shown
-    ForEachObject([&](UObject* o) { // one pass for every kind
-        if (IsDefaultObject(o)) return true;
-        EspThing t;
-        if (pickable && IsA(o, pickable)) {
+    if (g_on[EspItems])
+        for (UObject* o : Actors("CorePickable")) {
             bool active = true, hidden = false;
             GetBool(o, "bItemIsActive", &active);
             GetBool(o, "bHidden", &hidden);
@@ -689,31 +690,29 @@ void RefreshWorld(uint64_t now)
             hiddenCount += hidden;
             empty += !item;
             // Not bItemIsActive: the user saw pickups lying in plain sight that the ESP skipped because of it.
-            if (hidden || !item) return true;
-            t.label = Name(item);
+            if (hidden || !item) continue;
             int* stack = Member<int32_t>(o, "StackableCount");
-            if (stack && *stack > 1) t.label += "  x" + std::to_string(*stack);
-        } else if ((shelf && IsA(o, shelf)) || (chest && IsA(o, chest)) || (crate && IsA(o, crate))) {
-            t.kind = EspKind::Container;
-            t.label = IsA(o, chest) ? "Chest" : IsA(o, shelf) ? "Shelf" : "Crate";
-        } else if (save && IsA(o, save)) {
-            t.kind = EspKind::SavePoint;
-            t.label = "Save point";
-        } else {
-            return true;
+            add(o, Pretty(Name(item)) + (stack && *stack > 1 ? "  x" + std::to_string(*stack) : ""), EspKind::Item);
         }
-        found.push_back({o, std::move(t)});
-        return true;
-    });
-    for (auto& [o, t] : found) {
-        t.pos = Location(o);
-        g_world.push_back(std::move(t));
-    }
+    // Through their native parents: looking for a Blueprint class the level doesn't have goes over every object.
+    if (g_on[EspContainers] || g_on[EspSavePoints])
+        for (UObject* o : Actors("TASK_BaseActor")) {
+            if (IsA(o, "BP_TASK_SavePoint_C")) {
+                if (g_on[EspSavePoints]) add(o, "Save point", EspKind::SavePoint);
+            } else if (g_on[EspContainers]) {
+                if (IsA(o, "BP_LootContainerChest_C")) add(o, "Chest", EspKind::Container);
+                else if (IsA(o, "ShelfLootContainer")) add(o, "Shelf", EspKind::Container);
+            }
+        }
+    if (g_on[EspContainers])
+        for (UObject* o : Actors("BaseDestructible"))
+            if (IsA(o, "BPD_DestructableLoot_C")) add(o, "Crate", EspKind::Container);
     static uint64_t loggedAt;
     static std::string logged;
     char summary[160];
-    snprintf(summary, sizeof(summary), "%d pickups (%d inactive, %d hidden, %d without item), %zu things kept", pickups,
-             inactive, hiddenCount, empty, g_world.size());
+    int containers = int(std::count_if(g_world.begin(), g_world.end(), [](auto& t) { return t.kind == EspKind::Container; }));
+    snprintf(summary, sizeof(summary), "%d pickups (%d inactive, %d hidden, %d without item), %zu things kept, %d containers",
+             pickups, inactive, hiddenCount, empty, g_world.size(), containers);
     if (summary != logged && now - loggedAt > 10000) {
         loggedAt = now;
         logged = summary;
@@ -811,7 +810,8 @@ void TickEsp(UObject* pc, UObject* player, uint64_t now)
         bool bones = g_on[EspSkeleton] || g_on[EspChams] || g_on[EspHead];
         RefreshEnemies(now);
         ForEachEnemy([&](UObject* e) {
-            Attr h = GetAttr(EnemyAttributes(e), "Health"), m = GetAttr(EnemyAttributes(e), "MaxHealth");
+            UObject* attrs = EnemyAttributes(e);
+            Attr h = GetAttr(attrs, "Health"), m = GetAttr(attrs, "MaxHealth");
             if (h && h.Get() <= 0) return; // dead
             Vec p = Location(e);
             double d = Distance(me, p);
@@ -852,8 +852,7 @@ void TickEsp(UObject* pc, UObject* player, uint64_t now)
             }
         }
     }
-    std::lock_guard lock(g_espMutex);
-    g_esp = std::move(f);
+    PublishEsp(std::move(f));
 }
 
 // Once per engine frame: the free camera, the ESP and the aim circle follow the picture.
@@ -861,9 +860,8 @@ void TickFrame()
 {
     UObject* player = s.player.Get();
     if (UObject* pc = s.pc.Get(); pc && player) MoveFreeCam(pc, player);
-    if (player && (g_on[Esp] || (g_on[SilentAim] && g_on[EspAimFov]))) return TickEsp(s.pc.Get(), player, GetTickCount64());
-    std::lock_guard lock(g_espMutex);
-    g_esp = {};
+    if (player && (g_on[Esp] || (g_on[SilentAim] && g_on[EspAimFov]))) TickEsp(s.pc.Get(), player, GetTickCount64());
+    else if (g_espAt >= 0) PublishEsp({});
 }
 
 // ---- Silent aim. The fire ability asks UPlayerAbility_FireBase where each bullet's trace ends; we let the game
@@ -980,13 +978,8 @@ void TickPlayer(UObject* player, uint64_t now, Snapshot& snap)
     Override(settings, "SprintCooldownAfterShooting", sprint, kInstant);
 
     if (!CheatAvailable()) why[Invisible] = "The developers' cheat manager isn't available.";
-    // These cheats flip a state on each call: mirror it (reset when the cheat manager is recreated).
-    // Their state is a tag on the pawn's ability system (Cheats.Character.Invisible / .infiniteAmmo), so a new pawn
-    // (death, reload) starts without them; the same pawn coming back after a cutscene keeps them.
-    if (s.cheatPawn.Get() != player) {
-        s.cheatPawn = Weak(player);
-        s.cheatState[Invisible] = s.cheatState[InfiniteAmmo] = false;
-    }
+    // These cheats flip a state on each call: mirror it. It's a tag on the pawn's ability system
+    // (Cheats.Character.Invisible / .infiniteAmmo), so a new pawn (death, reload) starts without them (see Tick).
     auto cheatToggle = [&](Toggle t, const char* fn) {
         if (g_on[t] != s.cheatState[t] && (g_on[t] || s.cheat.Get()) && CheatAvailable() && CheatCall(fn))
             s.cheatState[t] = g_on[t];
@@ -1002,7 +995,7 @@ void TickPlayer(UObject* player, uint64_t now, Snapshot& snap)
     if (g_on[InfiniteAmmo]) { // also keep the magazine full ourselves: covers the cheat being missing or removed
         int* ammo = item && IsA(item, FindClass("ItemInfoRangedWeapon")) ? Member<int>(item, "AmmoInClip") : nullptr;
         if (ammo) {
-            int& top = s.maxAmmo[item];
+            int& top = s.maxAmmo[{item, Weak(item).index}];
             float* clip = Member<float>(item, "ClipSizeInfo");
             top = std::max({top, *ammo, clip ? int(*clip) : 0});
             *ammo = top;
@@ -1019,14 +1012,14 @@ void TickPlayer(UObject* player, uint64_t now, Snapshot& snap)
     if (!traceEnd || s.aimFailed) why[SilentAim] = "The game's shot function wasn't found.";
 
     // Auto lockpick: once a lockpick close-up has been open for a moment, let the game's own puzzle skip open it.
-    // The player state points at the puzzle task only while a puzzle is open, so the class lookups stay rare.
+    // The player state points at the puzzle task only while a puzzle is open.
     auto flag = [](UObject* o, const char* name) {
         bool v = false;
         return GetBool(o, name, &v) && v;
     };
     UObject* task = g_on[AutoLockpick] ? Ptr(Ptr(pc, "PlayerState"), "PuzzleRef") : nullptr;
-    UObject* puzzle = task && IsA(task, FindClass("BP_TASK_FocusEnvPuzzle_C")) ? Ptr(task, "PuzzleActorRef") : nullptr;
-    if (!puzzle || !IsA(puzzle, FindClass("BP_EnvPuzzleBaseActor_LockpickPuzzle_C")) || !flag(puzzle, "bPuzzleActive") ||
+    UObject* puzzle = task && IsA(task, "BP_TASK_FocusEnvPuzzle_C") ? Ptr(task, "PuzzleActorRef") : nullptr;
+    if (!puzzle || !IsA(puzzle, "BP_EnvPuzzleBaseActor_LockpickPuzzle_C") || !flag(puzzle, "bPuzzleActive") ||
         flag(puzzle, "PuzzleFinished")) {
         s.lockAt = 0;
     } else if (!s.lockAt) {
@@ -1053,7 +1046,7 @@ void TickPlayer(UObject* player, uint64_t now, Snapshot& snap)
         Override(settings, p, cooldown, kInstant);
     if (g_on[Unbreakable] && item && IsA(item, FindClass("ItemInfoMeleeWeapon"))) {
         if (int* d = Member<int>(item, "Durability")) {
-            int& top = s.maxDurability[item];
+            int& top = s.maxDurability[{item, Weak(item).index}];
             top = std::max(top, *d);
             *d = top;
         }
@@ -1085,10 +1078,7 @@ void TickPlayer(UObject* player, uint64_t now, Snapshot& snap)
     Attr speedAttr = GetAttr(attrs, "SpeedMultiplier");
     float speed = g_value[SpeedMult];
     if (!speedAttr) snap.valueWhy[SpeedMult] = "Speed attribute not found.";
-    else {
-        if (s.speedBase < 0) s.speedBase = *speedAttr.base;
-        if (speed != 1 || s.lastValue[SpeedMult] != 1) speedAttr.SetCurrent(s.speedBase * speed);
-    }
+    else if (speed != 1 || s.lastValue[SpeedMult] != 1) speedAttr.SetCurrent(*speedAttr.base * speed);
     float jump = g_value[JumpMult];
     if (float* z = Member<float>(cmc, "JumpZVelocity")) {
         if (s.jumpZ <= 0) s.jumpZ = *z;
@@ -1144,24 +1134,20 @@ void SlowRefresh(UObject* player, Snapshot& snap)
         {"ItemWeaponUpgrade", "Weapon upgrades"}, {"ItemEquipableToolMultiUserUsable", "Healing"},
         {"ItemEquippableTool", "Tools"},    {"ItemEquippable", "Equipment"},
     };
-    std::map<std::string, std::string> classOf; // item -> class name: every item from the registry, plus loaded ones
     ReadItemAssets();
-    for (const ItemAsset& a : g_itemAssets) classOf.emplace(a.name, a.cls);
-    ForEachInstance(FindClass("Item"), [&](UObject* o) {
-        std::string item = Name(o);
-        if (std::find(g_itemsLeftOut.begin(), g_itemsLeftOut.end(), item) == g_itemsLeftOut.end())
-            classOf.emplace(item, Name(reinterpret_cast<UObject*>(ClassOf(o))));
-        return true;
-    });
-    std::map<std::string, std::vector<Named>> byCat;
-    for (const auto& [item, cls] : classOf) {
-        auto it = kCategory.find(cls);
-        byCat[it == kCategory.end() ? "Misc" : it->second].push_back({item, 0});
-    }
-    snap.items.clear();
-    for (auto& [cat, list] : byCat) {
-        std::sort(list.begin(), list.end(), [](const Named& a, const Named& b) { return a.name < b.name; });
-        snap.items.emplace_back(cat, std::move(list));
+    if (g_itemAssets.empty() || snap.items.empty()) { // the registry's list never changes
+        std::map<std::string, std::string> classOf; // item -> class name, sorted by item
+        for (const ItemAsset& a : g_itemAssets) classOf.emplace(a.name, a.cls);
+        if (g_itemAssets.empty()) ForEachInstance(FindClass("Item"), [&](UObject* o) {
+                classOf.emplace(Name(o), Name(reinterpret_cast<UObject*>(ClassOf(o))));
+                return true;
+            });
+        std::map<std::string, std::vector<Named>> byCat;
+        for (const auto& [item, cls] : classOf) {
+            auto it = kCategory.find(cls);
+            byCat[it == kCategory.end() ? "Misc" : it->second].push_back({item, 0});
+        }
+        snap.items.assign(byCat.begin(), byCat.end());
     }
 
     // Objectives (gameplay tags) from the objective subsystem.
@@ -1192,13 +1178,12 @@ void SlowRefresh(UObject* player, Snapshot& snap)
     // Level checkpoints, nearest first.
     Vec me = Location(player);
     std::vector<std::pair<double, Named>> cps;
-    ForEachInstance(FindClass("LevelCheckpoint"), [&](UObject* o) {
+    for (UObject* o : Actors("LevelCheckpoint")) {
         double d = Distance(me, Location(o)) / 100.0;
         char label[96];
         snprintf(label, sizeof(label), "%s  ·  %.0f m", Name(o).c_str(), d);
         cps.push_back({d, {label, uint64_t(Weak(o).index)}});
-        return true;
-    });
+    }
     std::sort(cps.begin(), cps.end(), [](auto& a, auto& b) { return a.first < b.first; });
     snap.checkpoints.clear();
     for (auto& c : cps) snap.checkpoints.push_back(c.second);
@@ -1213,7 +1198,7 @@ void TickIntros(uint64_t now)
     s.splashAt = now;
     if (now - s.splashSince > 60000) s.introsDone = true; // missed them (menu loaded late): stop scanning
     UObject* splash = nullptr; // the live widget, not a template: the one whose screens exist
-    ForEachInstance(FindClass("W_SplashScreens_C"), [&](UObject* o) {
+    ForEachInstance(FindClass("W_SplashScreens_C", 0), [&](UObject* o) { // looked for at each try: they come fast
         if (Ptr(o, "W_SplashScreen_Saber")) splash = o;
         return !splash;
     });
@@ -1235,11 +1220,7 @@ void TickIntros(uint64_t now)
 void Tick()
 {
     uint64_t now = GetTickCount64();
-    Snapshot snap;
-    {
-        std::lock_guard lock(g_snapMutex);
-        snap = g_snap; // keep the slow-refresh lists between refreshes
-    }
+    static Snapshot snap; // kept between ticks (the slow-refresh lists), copied for the menu below
     snap.reflection = Ready();
     snap.why.fill("");
     snap.valueWhy.fill("");
@@ -1253,32 +1234,46 @@ void Tick()
         });
         s.pc = Weak(pc);
         s.cheat = {};
-        s.cheatTried = s.cheatClass = false;
+        s.cheatTried = false;
         std::fill(std::begin(s.cheatState), std::end(s.cheatState), false);
     }
     UObject* pawn = Ptr(s.pc.Get(), "Pawn");
     UObject* player = pawn && IsA(pawn, FindClass("PlayerCharacter")) ? pawn : nullptr;
-    if (player != s.player.Get()) { // new level or first load: per-pawn state starts over
+    if (player != s.player.Get()) {
         s.player = Weak(player);
-        s.attrs = Weak(AttributeSet(player, "PlayerAttributeSet"));
-        s.cmc = Weak(Ptr(player, "CharacterMovement"));
-        s.jumpZ = 0;
-        s.speedBase = -1;
-        s.maxAmmo.clear();
-        s.maxDurability.clear();
-        s.hiddenWidgets.clear();
-        s.camera = {};
-        std::fill(std::begin(s.applied), std::end(s.applied), false);
-        for (int v = 0; v < ValueCount; v++) s.lastValue[v] = kValues[v].def; // re-apply values to the new pawn
-        if (player) km::Log("Player found: %s", Name(player).c_str());
+        if (player && s.applied[FreeCam]) { // the game moved the view meanwhile: the free camera starts over
+            StopFreeCam(s.pc.Get(), player);
+            s.applied[FreeCam] = false;
+        }
+        // New level, death or first load: per-pawn state starts over. The same pawn coming back after a cutscene keeps
+        // it: starting over took its boosted jump for the normal one (each cutscene multiplied it again).
+        if (player && player == s.pawn.Get()) {
+            km::Log("Player back: %s", Name(player).c_str());
+        } else if (player) {
+            if (s.applied[HideHUD]) { // shown, then hidden again with the new widgets: none is left hidden for good
+                ShowWidgets();
+                s.applied[HideHUD] = false;
+            }
+            s.pawn = Weak(player);
+            s.attrs = s.cmc = {};
+            s.jumpZ = 0;
+            s.maxAmmo.clear();
+            s.maxDurability.clear();
+            s.cheatState[Invisible] = s.cheatState[InfiniteAmmo] = false;
+            for (int v = 0; v < ValueCount; v++) s.lastValue[v] = kValues[v].def; // re-apply values to the new pawn
+            km::Log("Player found: %s", Name(player).c_str());
+        }
     }
+    // Until found: the game can add them a moment after the pawn itself.
+    if (player && !s.attrs.Get()) s.attrs = Weak(AttributeSet(player, "PlayerAttributeSet"));
+    if (player && !s.cmc.Get()) s.cmc = Weak(Ptr(player, "CharacterMovement"));
 
     snap.player = player != nullptr;
     if (player) s.introsDone = true; // the intros only play before the first save is loaded
     TickIntros(now);
     if (player) {
         TickPlayer(player, now, snap);
-        if (now - s.slowAt > 1500) {
+        if (menu::IsOpen() && now - s.slowAt > 1500) { // only the menu shows these
             s.slowAt = now;
             SlowRefresh(player, snap);
         }
@@ -1289,15 +1284,14 @@ void Tick()
         snap.powersWhy = "Load a save first.";
         snap.powers = {};
         snap.money = snap.shopLevel = -1;
-        std::lock_guard lock(g_espMutex);
-        g_esp = {};
     }
     if (!snap.reflection) snap.why.fill("Game engine not hooked: see KetamineMenu.log.");
     snap.cheatManager = CheatAvailable();
     for (int i = 0; i < 3; i++) snap.slots[i] = s.slotMap[i];
 
+    if (!menu::IsOpen()) return;
     std::lock_guard lock(g_snapMutex);
-    g_snap = std::move(snap);
+    g_snap = snap;
 }
 
 template <class F> void OnGame(F&& f)
@@ -1308,6 +1302,9 @@ template <class F> void OnGame(F&& f)
 }
 
 } // namespace
+
+// Not stale either: the game stops running frames while it loads a level, and the last boxes stayed on the loading screen.
+bool EspVisible() { return g_espAt >= 0 && PreciseSeconds() - g_espAt < 0.25; }
 
 EspFrame GetEspFrame()
 {
@@ -1362,10 +1359,14 @@ void Init()
     SetFrameTick(TickFrame);
 }
 
-void Save()
+void Save(Toggle t) { cfg::SetInt("Toggles", kToggles[t].key, g_on[t] ? 1 : 0); }
+void Save(Value v) { cfg::SetFloat("Values", kValues[v].key, g_value[v]); }
+
+void Reset()
 {
-    for (int t = 0; t < ToggleCount; t++) cfg::SetInt("Toggles", kToggles[t].key, g_on[t] ? 1 : 0);
-    for (int v = 0; v < ValueCount; v++) cfg::SetFloat("Values", kValues[v].key, g_value[v]);
+    for (int t = 0; t < ToggleCount; t++) g_on[t] = kToggles[t].def;
+    for (int v = 0; v < ValueCount; v++) g_value[v] = kValues[v].def;
+    RunOnGameThread([] { s.slotMap = {}; });
 }
 
 void SetHealth(float value)
@@ -1507,9 +1508,7 @@ void KillNearby()
         double radius = g_value[KillRadius] * 100.0;
         int killed = 0;
         ForEachEnemy([&](UObject* e) {
-            if (Distance(me, Location(e)) > radius) return;
-            Call c(e, "KillEnemyInstantly");
-            if (c && c.Arg(0, false).Arg(1, player).Arg(2, false).Run()) killed++;
+            if (Distance(me, Location(e)) <= radius && KillEnemy(e, player)) killed++;
         });
         km::Log("Kill nearby: %d enemies within %.0f m", killed, radius / 100);
         char text[96];

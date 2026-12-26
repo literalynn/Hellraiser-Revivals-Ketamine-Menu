@@ -1,6 +1,5 @@
 #include "esp.h"
 #include "features.h"
-#include "text.h"
 #include "theme.h"
 #include "ue.h"
 
@@ -141,7 +140,7 @@ void DrawEnemy(ImDrawList* dl, const View& v, const feat::EspEnemy& e, float s)
             dl->AddCircle(hp, r, Raw(Pink), 20, 1.5f * s);
         }
     }
-    if (g_on[feat::EspSnaplines]) dl->AddLine({v.cx, ImGui::GetIO().DisplaySize.y},{(a.x + b.x) * 0.5f, b.y}, Raw(Alpha(Violet, 0.8f)), 1.f * s);
+    if (g_on[feat::EspSnaplines]) dl->AddLine({v.cx, ImGui::GetIO().DisplaySize.y}, {(a.x + b.x) * 0.5f, b.y}, Raw(Alpha(Violet, 0.8f)), 1.f * s);
     if (g_on[feat::EspBox]) {
         dl->AddRect({a.x - 1, a.y - 1}, {b.x + 1, b.y + 1}, Raw(Alpha(Black, 0.85f)), 0, 0, 3.f * s);
         dl->AddRect(a, b, Raw(Violet), 0, 0, 1.4f * s);
@@ -168,21 +167,20 @@ void DrawThing(ImDrawList* dl, const View& v, const feat::EspThing& t, float s)
     float r = 3.5f * s;
     dl->AddCircleFilled(p, r + 1.2f * s, Raw(Alpha(Black, 0.9f)), 12);
     dl->AddCircleFilled(p, r, Raw(col), 12);
-    std::string label = t.kind == feat::EspKind::Item ? Pretty(t.label) : t.label;
     char dist[16];
     snprintf(dist, sizeof(dist), "  %.0fm", t.distance);
     float size = 12 * s;
     ImVec2 at{p.x + r + 5 * s, p.y - size * 0.55f};
-    Label(dl, regular, size, at, Text, label.c_str());
-    Label(dl, regular, size, {at.x + regular->CalcTextSizeA(size, FLT_MAX, 0, label.c_str()).x, at.y}, col, dist);
+    Label(dl, regular, size, at, Text, t.label.c_str());
+    Label(dl, regular, size, {at.x + regular->CalcTextSizeA(size, FLT_MAX, 0, t.label.c_str()).x, at.y}, col, dist);
 }
 
 } // namespace
 
 void Draw()
 {
+    if (!feat::EspVisible()) return;
     bool circle = g_on[feat::SilentAim] && g_on[feat::EspAimFov];
-    if (!g_on[feat::Esp] && !circle) return;
     feat::EspFrame f = feat::GetEspFrame();
     View v;
     if (!ReadView(f, v)) return;
