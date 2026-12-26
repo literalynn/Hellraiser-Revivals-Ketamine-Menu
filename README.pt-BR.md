@@ -25,7 +25,7 @@
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/literalynn/Hellraiser-Revivals-Ketamine-Menu?color=AC6EE2&label=download"></a>
   <a href="https://www.nexusmods.com/clivebarkershellraiserrevival/mods/27"><img alt="Nexus Mods" src="https://img.shields.io/badge/Nexus%20Mods-Ketamine%20Menu-F89FCD"></a>
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml"><img alt="Build" src="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml/badge.svg"></a>
-  <img alt="Game version" src="https://img.shields.io/badge/game-1.1.1.227384-F89FCD">
+  <img alt="Game version" src="https://img.shields.io/badge/game-1.3.0.228270-F89FCD">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-1B1B23">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-AC6EE2"></a>
 </p>
@@ -167,7 +167,7 @@ na dica, em vez de fechar o jogo.
 
 ## Compatibilidade
 
-- **Jogo:** testado nas versões `1.1.1.227384` (Steam, atualização de outubro de 2026) e `1.0.1.227219`. Outras versões podem funcionar:
+- **Jogo:** testado nas versões `1.3.0.228270` (Steam, atualização de novembro de 2026), `1.2.0`, `1.1.1` e `1.0.1`. Outras versões podem funcionar:
   o que não for encontrado fica cinza.
 - **Renderização:** DirectX 12 (padrão) e DirectX 11.
 - **Outros mods:** o menu usa `winmm.dll`, então não conflita com ReShade (`dxgi.dll`) nem com UE4SS (`dwmapi.dll`).

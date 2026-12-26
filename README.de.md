@@ -25,7 +25,7 @@
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/literalynn/Hellraiser-Revivals-Ketamine-Menu?color=AC6EE2&label=download"></a>
   <a href="https://www.nexusmods.com/clivebarkershellraiserrevival/mods/27"><img alt="Nexus Mods" src="https://img.shields.io/badge/Nexus%20Mods-Ketamine%20Menu-F89FCD"></a>
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml"><img alt="Build" src="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml/badge.svg"></a>
-  <img alt="Game version" src="https://img.shields.io/badge/game-1.1.1.227384-F89FCD">
+  <img alt="Game version" src="https://img.shields.io/badge/game-1.3.0.228270-F89FCD">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-1B1B23">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-AC6EE2"></a>
 </p>
@@ -167,7 +167,7 @@ der Grund steht im Tooltip, statt dass das Spiel abstürzt.
 
 ## Kompatibilität
 
-- **Spiel:** getestet mit Version `1.1.1.227384` (Steam, Update vom Oktober 2026) und `1.0.1.227219`. Andere Versionen können funktionieren:
+- **Spiel:** getestet mit den Versionen `1.3.0.228270` (Steam, Update vom November 2026), `1.2.0`, `1.1.1` und `1.0.1`. Andere Versionen können funktionieren:
   Was nicht gefunden wird, ist ausgegraut.
 - **Renderer:** DirectX 12 (Standard) und DirectX 11.
 - **Andere Mods:** das Menü nutzt `winmm.dll` und kommt deshalb ReShade (`dxgi.dll`) und UE4SS (`dwmapi.dll`) nicht in die Quere.

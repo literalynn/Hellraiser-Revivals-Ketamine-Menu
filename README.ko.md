@@ -25,7 +25,7 @@
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/literalynn/Hellraiser-Revivals-Ketamine-Menu?color=AC6EE2&label=download"></a>
   <a href="https://www.nexusmods.com/clivebarkershellraiserrevival/mods/27"><img alt="Nexus Mods" src="https://img.shields.io/badge/Nexus%20Mods-Ketamine%20Menu-F89FCD"></a>
   <a href="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml"><img alt="Build" src="https://github.com/literalynn/Hellraiser-Revivals-Ketamine-Menu/actions/workflows/build.yml/badge.svg"></a>
-  <img alt="Game version" src="https://img.shields.io/badge/game-1.1.1.227384-F89FCD">
+  <img alt="Game version" src="https://img.shields.io/badge/game-1.3.0.228270-F89FCD">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-1B1B23">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-AC6EE2"></a>
 </p>
@@ -167,7 +167,7 @@ Clive Barker's Hellraiser - Revival\
 
 ## 호환성
 
-- **게임:** `1.1.1.227384`(Steam, 2026년 10월 업데이트)와 `1.0.1.227219`에서 테스트했습니다. 다른 버전에서도 작동할 수 있으며,
+- **게임:** `1.3.0.228270`(Steam, 2026년 11월 업데이트), `1.2.0`, `1.1.1`, `1.0.1`에서 테스트했습니다. 다른 버전에서도 작동할 수 있으며,
   찾지 못한 기능은 비활성화됩니다.
 - **렌더러:** DirectX 12(기본)와 DirectX 11.
 - **다른 모드:** 이 메뉴는 `winmm.dll`을 사용하므로 ReShade(`dxgi.dll`)나 UE4SS(`dwmapi.dll`)와 충돌하지 않습니다.
